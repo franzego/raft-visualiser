@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Raft Consensus Visualizer</title>
+  <title>Raft Consensus Visualizer &amp; Chaos Playground</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="app.js" defer></script>
 </head>
@@ -12,7 +12,7 @@
     <header class="topbar">
       <div class="brand">
         <h1>Raft Consensus Visualizer</h1>
-        <p class="subtitle">3-Node Core Cluster &middot; Figure 2 State Machine</p>
+        <p class="subtitle">3-Node Core Cluster &middot; Chaos Playground</p>
       </div>
 
       <div class="cluster-meta">
@@ -25,27 +25,131 @@
           <span id="cluster-leader" class="mono">—</span>
         </div>
         <div class="meta-pill">
+          <span class="meta-label">Term</span>
+          <span id="cluster-term" class="mono">0</span>
+        </div>
+        <div class="meta-pill">
           <span class="meta-label">Tick</span>
           <span id="cluster-tick" class="mono">0</span>
         </div>
+        <div class="meta-pill">
+          <span id="safety-badge" class="status-badge status-safe">No Split-Brain</span>
+        </div>
+        <button id="heal-all-btn" class="btn btn-heal" type="button">Heal All</button>
       </div>
     </header>
 
-    <section class="command-bar" aria-label="Submit Raft command">
-      <form id="cmd-form" class="cmd-form">
-        <label for="cmd-input" class="sr-only">Command</label>
-        <input
-          id="cmd-input"
-          class="cmd-input"
-          type="text"
-          name="command"
-          placeholder="Enter command to append (e.g. set x=42)"
-          autocomplete="off"
-          required
-        />
-        <button id="cmd-submit" class="cmd-button" type="submit">Append Command</button>
-      </form>
-      <div id="cmd-feedback" class="cmd-feedback" aria-live="polite"></div>
+    <section class="playground-grid" aria-label="Topology and chaos controls">
+      <div class="panel topology-panel">
+        <div class="panel-header">
+          <h2>Interactive Topology</h2>
+          <span class="panel-hint">Click node to select &middot; Click arrow to toggle asymmetric drop</span>
+        </div>
+        <svg id="topology-svg" class="topology-svg" viewBox="0 0 560 320" role="img" aria-label="Raft cluster topology">
+          <defs>
+            <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#4b6482" />
+            </marker>
+            <marker id="arrow-cut" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149" />
+            </marker>
+          </defs>
+          <g id="svg-links"></g>
+          <g id="svg-packets"></g>
+          <g id="svg-nodes"></g>
+        </svg>
+      </div>
+
+      <div class="panel controls-panel">
+        <div class="panel-header">
+          <h2>Chaos &amp; Write Controls</h2>
+          <span id="selected-node-label" class="mono selected-pill">node-1</span>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">Selected Node Actions</div>
+          <div class="btn-row">
+            <button id="btn-kill" class="btn btn-danger" type="button">Kill</button>
+            <button id="btn-pause" class="btn btn-warn" type="button">Pause</button>
+            <button id="btn-restart" class="btn btn-safe" type="button">Restart</button>
+            <button id="btn-isolate" class="btn btn-warn" type="button">Isolate</button>
+            <button id="btn-reconnect" class="btn btn-neutral" type="button">Reconnect</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">Cluster Shortcuts</div>
+          <div class="btn-row">
+            <button id="btn-kill-leader" class="btn btn-danger" type="button">Kill Leader</button>
+            <button id="btn-isolate-leader" class="btn btn-warn" type="button">Isolate Leader</button>
+            <button id="btn-heal-partitions" class="btn btn-neutral" type="button">Heal Partitions</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">Network Fault Injection</div>
+          <div class="slider-grid">
+            <label class="slider-row" for="drop-prob">
+              <span>Packet Drop</span>
+              <input id="drop-prob" type="range" min="0" max="100" step="5" value="0" />
+              <span id="drop-prob-val" class="mono">0%</span>
+            </label>
+            <label class="slider-row" for="delay-prob">
+              <span>Packet Delay</span>
+              <input id="delay-prob" type="range" min="0" max="100" step="5" value="0" />
+              <span id="delay-prob-val" class="mono">0%</span>
+            </label>
+            <label class="slider-row" for="max-delay">
+              <span>Max Delay Ticks</span>
+              <input id="max-delay" type="range" min="0" max="15" step="1" value="0" />
+              <span id="max-delay-val" class="mono">0t</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">Client Write (POST /cmd)</div>
+          <form id="cmd-form" class="cmd-form">
+            <label for="cmd-input" class="sr-only">Command</label>
+            <input
+              id="cmd-input"
+              class="cmd-input"
+              type="text"
+              name="command"
+              placeholder="e.g. set x=42"
+              autocomplete="off"
+              required
+            />
+            <button id="cmd-submit" class="btn btn-safe" type="submit">Append</button>
+          </form>
+          <div id="cmd-feedback" class="feedback-line" aria-live="polite"></div>
+          <div id="chaos-feedback" class="feedback-line" aria-live="polite"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="observability-grid" aria-label="Commit progress and event stream">
+      <div class="panel chart-panel">
+        <div class="panel-header">
+          <h2>commitIndex Movement</h2>
+          <div class="chart-legend">
+            <span class="legend-item"><i class="dot dot-n1"></i>node-1</span>
+            <span class="legend-item"><i class="dot dot-n2"></i>node-2</span>
+            <span class="legend-item"><i class="dot dot-n3"></i>node-3</span>
+          </div>
+        </div>
+        <svg id="commit-chart" class="commit-chart" viewBox="0 0 520 170" role="img" aria-label="commitIndex over time"></svg>
+      </div>
+
+      <div class="panel events-panel">
+        <div class="panel-header">
+          <h2>Structured Event Stream</h2>
+          <span id="event-count" class="panel-hint mono">0 events</span>
+        </div>
+        <div id="event-list" class="event-list">
+          <div class="empty-events">Waiting for events...</div>
+        </div>
+      </div>
     </section>
 
     <main id="cluster-grid" class="cluster-grid" aria-label="Raft nodes">

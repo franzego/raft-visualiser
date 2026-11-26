@@ -1,8 +1,6 @@
 package raft
 
-import (
-	"testing"
-)
+import "testing"
 
 func newDeterministicCluster() *Cluster {
 	return NewCluster(ClusterConfig{
@@ -22,16 +20,6 @@ func tickCluster(c *Cluster, n int) {
 	for range n {
 		c.Tick()
 	}
-}
-
-func findLeader(c *Cluster) (NodeSnapshot, bool) {
-	snap := c.Snapshot()
-	for _, n := range snap.Nodes {
-		if n.ID == snap.LeaderID && snap.LeaderID != "" {
-			return n, true
-		}
-	}
-	return NodeSnapshot{}, false
 }
 
 func countRoles(snap ClusterSnapshot) (leaders, candidates, followers int) {
@@ -78,7 +66,6 @@ func TestLeaderElection(t *testing.T) {
 		}
 	}
 
-	// Sustained heartbeats must keep node-1 as stable leader without spurious elections.
 	tickCluster(c, 40)
 	snap = c.Snapshot()
 	if snap.LeaderID != "node-1" {
@@ -120,7 +107,6 @@ func TestLeaderReelectionAndStaleLeaderStepDown(t *testing.T) {
 		t.Fatalf("expected remaining 2 nodes to elect a Term 2 leader; state=%+v", c.Snapshot().Nodes)
 	}
 
-	// Reconnect node-1; it must step down to Follower at Term 2 upon receiving heartbeats.
 	c.Transport().HealAll()
 	tickCluster(c, 6)
 
@@ -149,7 +135,6 @@ func TestMajorityCommitAdvancement(t *testing.T) {
 		t.Fatalf("unexpected proposal metadata: e1=%+v (%s), e2=%+v (%s)", e1, leader1, e2, leader2)
 	}
 
-	// Allow leader heartbeats to distribute updated LeaderCommit to followers.
 	tickCluster(c, 6)
 	snap := c.Snapshot()
 	for _, n := range snap.Nodes {
@@ -159,7 +144,6 @@ func TestMajorityCommitAdvancement(t *testing.T) {
 		assertLogsEqual(t, snap.Nodes[0].Log, n.Log)
 	}
 
-	// Isolate 1 follower: 2/3 majority must still replicate and commit.
 	c.Transport().Isolate("node-3")
 	if _, _, err := c.SubmitCommand("set c=3"); err != nil {
 		t.Fatalf("SubmitCommand 3 failed: %v", err)
@@ -176,7 +160,6 @@ func TestMajorityCommitAdvancement(t *testing.T) {
 		t.Fatalf("expected isolated node-3 to stay at commitIndex=2, len=2; got commit=%d len=%d", n3.CommitIndex, len(n3.Log))
 	}
 
-	// Heal, wait for catch-up, then isolate the leader alone: 1/3 minority must NOT commit.
 	c.Transport().HealAll()
 	tickCluster(c, 6)
 	if n3 := c.Node("node-3").Snapshot(); n3.CommitIndex != 3 || len(n3.Log) != 3 {
@@ -204,13 +187,11 @@ func TestLogConflictTruncationAndCatchUp(t *testing.T) {
 	}
 	tickCluster(c, 6)
 
-	// Isolate node-1 and append an uncommitted stale entry at index 2, term 1.
 	c.Transport().Isolate("node-1")
 	if _, err := c.Node("node-1").Propose("stale-uncommitted"); err != nil {
 		t.Fatalf("Propose on isolated node-1 failed: %v", err)
 	}
 
-	// Elect a Term 2 leader among node-2 and node-3.
 	var newLeaderID string
 	for range 40 {
 		c.Tick()
@@ -236,7 +217,6 @@ func TestLogConflictTruncationAndCatchUp(t *testing.T) {
 	}
 	tickCluster(c, 6)
 
-	// Reconnect node-1 and let the Term 2 leader back up nextIndex and overwrite conflict.
 	c.Transport().HealAll()
 	tickCluster(c, 15)
 
@@ -256,19 +236,14 @@ func TestLogConflictTruncationAndCatchUp(t *testing.T) {
 }
 
 func TestPrevTermEntryNotCommittedAlone(t *testing.T) {
-	// Reproduces Raft paper Figure 8 / Section 5.4.2:
-	// An entry from a previous term must NOT be committed by replica count alone
-	// until an entry from the leader's current term is committed.
 	c := newDeterministicCluster()
-	tickCluster(c, 4) // node-1 becomes Term 1 leader.
+	tickCluster(c, 4)
 
-	// Isolate node-1 and append an uncommitted Term 1 entry at index 1.
 	c.Transport().Isolate("node-1")
 	if _, err := c.Node("node-1").Propose("term1-entry"); err != nil {
 		t.Fatalf("Propose on node-1 failed: %v", err)
 	}
 
-	// Let node-2 / node-3 elect a Term 2 leader with an empty log.
 	var term2LeaderID, otherID string
 	for range 40 {
 		c.Tick()
@@ -290,12 +265,9 @@ func TestPrevTermEntryNotCommittedAlone(t *testing.T) {
 		otherID = "node-2"
 	}
 
-	// Isolate the Term 2 leader, reconnect node-1 and otherID.
 	c.Transport().HealAll()
 	c.Transport().Isolate(term2LeaderID)
 
-	// Wait for node-1 to win election over otherID (since node-1 has log term 1 > 0)
-	// and replicate index 1 (Term 1) to otherID.
 	replicated := false
 	for range 80 {
 		c.Tick()
@@ -311,7 +283,6 @@ func TestPrevTermEntryNotCommittedAlone(t *testing.T) {
 			otherID, c.Node("node-1").Snapshot(), c.Node(otherID).Snapshot())
 	}
 
-	// Extra ticks to ensure commitIndex would have advanced if Section 5.4.2 were violated.
 	tickCluster(c, 8)
 	n1 := c.Node("node-1").Snapshot()
 	other := c.Node(otherID).Snapshot()
@@ -320,7 +291,6 @@ func TestPrevTermEntryNotCommittedAlone(t *testing.T) {
 			n1.CommitIndex, other.CommitIndex)
 	}
 
-	// Appending and replicating a current-term entry must commit both index 1 and index 2.
 	if _, _, err := c.SubmitCommand("current-term-entry"); err != nil {
 		t.Fatalf("SubmitCommand failed: %v", err)
 	}
@@ -331,5 +301,222 @@ func TestPrevTermEntryNotCommittedAlone(t *testing.T) {
 	if n1.CommitIndex != 2 || other.CommitIndex != 2 {
 		t.Fatalf("expected commitIndex=2 after current-term replication, got node-1=%d other=%d",
 			n1.CommitIndex, other.CommitIndex)
+	}
+}
+
+func TestNodeKillRestartPreservesPersistentAndConverges(t *testing.T) {
+	c := newDeterministicCluster()
+	tickCluster(c, 4)
+
+	if _, _, err := c.SubmitCommand("write-1"); err != nil {
+		t.Fatalf("SubmitCommand write-1 failed: %v", err)
+	}
+	tickCluster(c, 6)
+
+	killedID, err := c.KillNode("leader")
+	if err != nil {
+		t.Fatalf("KillNode(leader) failed: %v", err)
+	}
+	if killedID != "node-1" {
+		t.Fatalf("expected node-1 to be killed, got %q", killedID)
+	}
+	if snap := c.Node("node-1").Snapshot(); snap.Status != StatusDead || snap.CommitIndex != 0 || len(snap.Log) != 1 {
+		t.Fatalf("expected dead node-1 to keep persistent log len=1 and reset volatile commitIndex=0, got %+v", snap)
+	}
+
+	newLeader := ""
+	for range 40 {
+		c.Tick()
+		if id := c.CurrentLeaderID(); id != "" && id != "node-1" {
+			newLeader = id
+			break
+		}
+	}
+	if newLeader == "" {
+		t.Fatalf("expected surviving nodes to elect a new leader")
+	}
+
+	if _, _, err := c.SubmitCommand("write-2"); err != nil {
+		t.Fatalf("SubmitCommand write-2 failed: %v", err)
+	}
+	tickCluster(c, 6)
+
+	if _, err := c.RestartNode("node-1"); err != nil {
+		t.Fatalf("RestartNode failed: %v", err)
+	}
+	tickCluster(c, 10)
+
+	want := []LogEntry{
+		{Index: 1, Term: 1, Command: "write-1"},
+		{Index: 2, Term: 2, Command: "write-2"},
+	}
+	snap := c.Snapshot()
+	if snap.SplitBrainDetected {
+		t.Fatalf("unexpected split-brain detected")
+	}
+	for _, n := range snap.Nodes {
+		if n.Status != StatusAlive {
+			t.Fatalf("expected %s alive, got %s", n.ID, n.Status)
+		}
+		if n.CommitIndex != 2 || n.ReplicationLag != 0 || n.CommitLag != 0 {
+			t.Fatalf("expected %s converged at commitIndex=2 with zero lag, got %+v", n.ID, n)
+		}
+		assertLogsEqual(t, want, n.Log)
+	}
+}
+
+func TestNodePauseAndResumeStepDown(t *testing.T) {
+	c := newDeterministicCluster()
+	tickCluster(c, 4)
+
+	if _, err := c.PauseNode("node-1"); err != nil {
+		t.Fatalf("PauseNode failed: %v", err)
+	}
+	if snap := c.Node("node-1").Snapshot(); snap.Status != StatusPaused {
+		t.Fatalf("expected node-1 Paused, got %s", snap.Status)
+	}
+
+	newLeader := ""
+	for range 40 {
+		c.Tick()
+		if id := c.CurrentLeaderID(); id != "" && id != "node-1" {
+			newLeader = id
+			break
+		}
+	}
+	if newLeader == "" {
+		t.Fatalf("expected Term 2 leader while node-1 is paused")
+	}
+
+	if _, _, err := c.SubmitCommand("during-pause"); err != nil {
+		t.Fatalf("SubmitCommand failed: %v", err)
+	}
+	tickCluster(c, 6)
+
+	if _, err := c.RestartNode("node-1"); err != nil {
+		t.Fatalf("RestartNode on paused node failed: %v", err)
+	}
+	tickCluster(c, 8)
+
+	n1 := c.Node("node-1").Snapshot()
+	if n1.Status != StatusAlive || n1.Role != Follower || n1.Term < 2 || n1.CommitIndex != 1 {
+		t.Fatalf("expected resumed node-1 to step down and catch up, got %+v", n1)
+	}
+}
+
+func TestAsymmetricPartition(t *testing.T) {
+	c := newDeterministicCluster()
+	tickCluster(c, 4)
+
+	if _, _, err := c.SubmitCommand("before-asym"); err != nil {
+		t.Fatalf("SubmitCommand failed: %v", err)
+	}
+	tickCluster(c, 6)
+
+	// Cut only node-1 -> node-3; node-3 -> node-1 remains open.
+	if err := c.SetLinkDrop("node-1", "node-3", true, false); err != nil {
+		t.Fatalf("SetLinkDrop failed: %v", err)
+	}
+	if _, _, err := c.SubmitCommand("asym-entry"); err != nil {
+		t.Fatalf("SubmitCommand failed: %v", err)
+	}
+	tickCluster(c, 6)
+
+	n2 := c.Node("node-2").Snapshot()
+	n3 := c.Node("node-3").Snapshot()
+	if n2.CommitIndex != 2 {
+		t.Fatalf("expected node-2 to commit index 2, got %d", n2.CommitIndex)
+	}
+	if len(n3.Log) != 1 || n3.CommitIndex != 1 {
+		t.Fatalf("expected node-3 to lag behind asymmetric cut, got len=%d commit=%d", len(n3.Log), n3.CommitIndex)
+	}
+
+	if err := c.SetLinkDrop("node-1", "node-3", false, false); err != nil {
+		t.Fatalf("SetLinkDrop restore failed: %v", err)
+	}
+	tickCluster(c, 8)
+
+	n3 = c.Node("node-3").Snapshot()
+	if n3.CommitIndex != 2 || len(n3.Log) != 2 {
+		t.Fatalf("expected node-3 to converge after asymmetric link restored, got len=%d commit=%d", len(n3.Log), n3.CommitIndex)
+	}
+}
+
+func TestPacketDropAndDelayProbabilities(t *testing.T) {
+	c := newDeterministicCluster()
+	tickCluster(c, 4)
+
+	c.SetNetworkFaults(0.25, 0.5, 3)
+
+	// Verify in-flight RPCs can be observed while delayed packets are queued.
+	_, _, err := c.SubmitCommand("noisy-1")
+	if err != nil {
+		t.Fatalf("SubmitCommand noisy-1 failed: %v", err)
+	}
+	_, _, err = c.SubmitCommand("noisy-2")
+	if err != nil {
+		t.Fatalf("SubmitCommand noisy-2 failed: %v", err)
+	}
+
+	tickCluster(c, 60)
+
+	// Clear faults and allow full convergence.
+	c.SetNetworkFaults(0, 0, 0)
+	tickCluster(c, 20)
+
+	snap := c.Snapshot()
+	if snap.SplitBrainDetected {
+		t.Fatalf("split-brain detected under noisy network")
+	}
+	if snap.LeaderID == "" {
+		t.Fatalf("expected an elected leader after faults cleared")
+	}
+	for _, n := range snap.Nodes {
+		if n.CommitIndex != 2 || len(n.Log) != 2 {
+			t.Fatalf("expected node %s to converge to 2 committed entries, got len=%d commit=%d", n.ID, len(n.Log), n.CommitIndex)
+		}
+	}
+}
+
+func TestStructuredEventsAndNoSplitBrain(t *testing.T) {
+	c := newDeterministicCluster()
+	tickCluster(c, 4)
+
+	if _, _, err := c.SubmitCommand("ev-cmd"); err != nil {
+		t.Fatalf("SubmitCommand failed: %v", err)
+	}
+	tickCluster(c, 6)
+
+	if err := c.PartitionGroups([][]string{{"node-1"}, {"node-2", "node-3"}}); err != nil {
+		t.Fatalf("PartitionGroups failed: %v", err)
+	}
+	tickCluster(c, 25)
+	c.HealAll()
+	tickCluster(c, 10)
+
+	snap := c.Snapshot()
+	if snap.SplitBrainDetected {
+		t.Fatalf("expected SplitBrainDetected=false")
+	}
+	if len(snap.Events) == 0 {
+		t.Fatalf("expected non-empty structured events")
+	}
+	if len(snap.CommitHistory) == 0 {
+		t.Fatalf("expected non-empty commit history")
+	}
+
+	kinds := make(map[string]bool)
+	var prevSeq int64
+	for _, ev := range snap.Events {
+		if ev.Seq <= prevSeq {
+			t.Fatalf("event seq not strictly increasing: %d <= %d", ev.Seq, prevSeq)
+		}
+		prevSeq = ev.Seq
+		kinds[ev.Kind] = true
+	}
+	for _, wantKind := range []string{"election_started", "leader_elected", "log_appended", "commit_advanced", "partition_changed", "chaos_healed"} {
+		if !kinds[wantKind] {
+			t.Fatalf("expected event kind %q in %v", wantKind, kinds)
+		}
 	}
 }

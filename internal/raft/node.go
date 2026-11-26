@@ -1,75 +1,73 @@
 package raft
 
 import (
+	"fmt"
 	"math/rand"
 	"slices"
 	"strings"
 	"sync"
 )
 
-// NodeConfig configures a single Raft node.
 type NodeConfig struct {
 	ID                     string
 	Peers                  []string
 	HeartbeatInterval      int
-	minRandVal             int
-	maxRandVal             int
+	ElectionMin            int
+	ElectionMax            int
 	InitialElectionTimeout int
 	Rand                   *rand.Rand
 	Transport              Transport
+	OnEvent                EventSink
 }
 
-// Node implements a single Raft consensus state machineof the Raft paper.
 type Node struct {
 	mu sync.Mutex
 
 	id        string
 	peers     []string
 	transport Transport
+	onEvent   EventSink
 
 	heartbeatInterval int
-	minRandVal        int
-	maxRandVal        int
-	rnd               *rand.Rand
+	electionMin       int
+	electionMax       int
+	rng               *rand.Rand
 
-	// Persistent state on all servers
+	status      NodeStatus
 	currentTerm int
 	votedFor    string
-	log         []LogEntry // log[0] is a sentinel {Index: 0, Term: 0}
+	log         []LogEntry
 
-	// Volatile state on all servers.
 	commitIndex int
 	lastApplied int
 	role        Role
 	leaderID    string
 
-	// Volatile state on leaders.
-	nextIndex  map[string]int
-	matchIndex map[string]int
+	nextIndex    map[string]int
+	matchIndex   map[string]int
+	votesGranted map[string]bool
 
-	// Tick-based timers.
-	toStartElectionTicker int
-	electionTimeout       int
-	heartbeatElapsed      int
+	electionElapsed  int
+	electionTimeout  int
+	heartbeatElapsed int
 }
 
-// NewNode creates a Follower node
 func NewNode(cfg NodeConfig) *Node {
 	hb := cfg.HeartbeatInterval
 	if hb <= 0 {
-		hb = 3 // 3 ticks
+		hb = 3
 	}
-	emin := cfg.minRandVal
+	emin := cfg.ElectionMin
 	if emin <= 0 {
 		emin = 10
 	}
-	emax := cfg.maxRandVal
+	emax := cfg.ElectionMax
 	if emax < emin {
 		emax = emin
 	}
-	rnd := cfg.Rand
-	if rnd == nil {
-		rnd = rand.New(rand.NewSource(1))
+	rng := cfg.Rand
+	if rng == nil {
+		rng = rand.New(rand.NewSource(1))
 	}
 	peers := append([]string(nil), cfg.Peers...)
 	slices.Sort(peers)
@@ -78,10 +76,12 @@ func NewNode(cfg NodeConfig) *Node {
 		id:                cfg.ID,
 		peers:             peers,
 		transport:         cfg.Transport,
+		onEvent:           cfg.OnEvent,
 		heartbeatInterval: hb,
-		minRandVal:        emin,
-		maxRandVal:        emax,
-		rnd:               rnd,
+		electionMin:       emin,
+		electionMax:       emax,
+		rng:               rng,
+		status:            StatusAlive,
 		log:               []LogEntry{{Index: 0, Term: 0}},
 		role:              Follower,
 	}
@@ -93,22 +93,76 @@ func NewNode(cfg NodeConfig) *Node {
 	return n
 }
 
-func (n *Node) resetElectionTimeoutLocked() {
-	span := n.maxRandVal - n.minRandVal + 1
-	if span <= 1 {
-		n.electionTimeout = n.minRandVal
-		return
+func (n *Node) emit(kind, peerID string, term int, detail string) {
+	if n.onEvent != nil {
+		n.onEvent(kind, n.id, peerID, term, detail)
 	}
-	n.electionTimeout = n.minRandVal + n.rnd.Intn(span)
 }
 
-// stepDownLocked is called when a follower receives an rpc of a term superior to its current term. It takes that term and also becomes a follower if it was a candidate when the RPC arrived.
+func (n *Node) Status() NodeStatus {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.status
+}
+
+func (n *Node) Pause() {
+	n.mu.Lock()
+	if n.status == StatusAlive {
+		n.status = StatusPaused
+	}
+	n.mu.Unlock()
+}
+
+func (n *Node) Kill() {
+	n.mu.Lock()
+	n.status = StatusDead
+	n.role = Follower
+	n.leaderID = ""
+	n.commitIndex = 0
+	n.lastApplied = 0
+	n.nextIndex = nil
+	n.matchIndex = nil
+	n.votesGranted = nil
+	n.electionElapsed = 0
+	n.heartbeatElapsed = 0
+	n.mu.Unlock()
+}
+
+func (n *Node) Restart() {
+	n.mu.Lock()
+	wasDead := n.status == StatusDead
+	if wasDead {
+		n.role = Follower
+		n.leaderID = ""
+		n.commitIndex = 0
+		n.lastApplied = 0
+		n.nextIndex = nil
+		n.matchIndex = nil
+		n.votesGranted = nil
+		n.electionElapsed = 0
+		n.heartbeatElapsed = 0
+		n.resetElectionTimeoutLocked()
+	}
+	n.status = StatusAlive
+	n.mu.Unlock()
+}
+
+func (n *Node) resetElectionTimeoutLocked() {
+	span := n.electionMax - n.electionMin + 1
+	if span <= 1 {
+		n.electionTimeout = n.electionMin
+		return
+	}
+	n.electionTimeout = n.electionMin + n.rng.Intn(span)
+}
+
 func (n *Node) stepDownLocked(newTerm int) {
 	n.currentTerm = newTerm
 	n.role = Follower
 	n.votedFor = ""
 	n.leaderID = ""
-	n.toStartElectionTicker = 0
+	n.votesGranted = nil
+	n.electionElapsed = 0
 	n.resetElectionTimeoutLocked()
 }
 
@@ -118,24 +172,27 @@ func (n *Node) applyCommittedLocked() {
 	}
 }
 
-// Tick advances the node's logical clock by one tick (A tick is 50ms). 3 ticks represents the heartbeat the leader uses to keep in touch with the rest of the cluster(the heartbeatInterval). If the followers don't get a heartbeat in 3 ticks(toStartElectionTicker), the node with the shortest time (electionTimeout), positions itself as the leader - It increases its term, moves to candidate role and send RPC vote message.
 func (n *Node) Tick() {
 	n.mu.Lock()
+	if n.status != StatusAlive {
+		n.mu.Unlock()
+		return
+	}
 	if n.role == Leader {
 		n.heartbeatElapsed++
-		ok := n.heartbeatElapsed >= n.heartbeatInterval
-		if ok {
+		shouldBroadcast := n.heartbeatElapsed >= n.heartbeatInterval
+		if shouldBroadcast {
 			n.heartbeatElapsed = 0
 		}
 		n.mu.Unlock()
-		if ok {
+		if shouldBroadcast {
 			n.broadcastAppendEntries()
 		}
 		return
 	}
 
-	n.toStartElectionTicker++
-	shouldElect := n.toStartElectionTicker >= n.electionTimeout
+	n.electionElapsed++
+	shouldElect := n.electionElapsed >= n.electionTimeout
 	n.mu.Unlock()
 
 	if shouldElect {
@@ -145,67 +202,46 @@ func (n *Node) Tick() {
 
 func (n *Node) startElection() {
 	n.mu.Lock()
+	if n.status != StatusAlive {
+		n.mu.Unlock()
+		return
+	}
 	n.currentTerm++
 	n.role = Candidate
 	n.votedFor = n.id
 	n.leaderID = ""
-	n.toStartElectionTicker = 0
+	n.votesGranted = map[string]bool{n.id: true}
+	n.electionElapsed = 0
 	n.resetElectionTimeoutLocked()
 
 	term := n.currentTerm
 	lastIdx := len(n.log) - 1
 	lastTerm := n.log[lastIdx].Term
 	peers := append([]string(nil), n.peers...)
+	majority := (len(peers)+1)/2 + 1
+	if len(n.votesGranted) >= majority {
+		n.becomeLeaderLocked()
+		n.mu.Unlock()
+		n.emit("election_started", "", term, fmt.Sprintf("started election in term %d", term))
+		n.emit("leader_elected", "", term, fmt.Sprintf("elected leader in term %d", term))
+		return
+	}
 	n.mu.Unlock()
 
-	votes := 1
-	majority := (len(peers)+1)/2 + 1
+	n.emit("election_started", "", term, fmt.Sprintf("started election in term %d", term))
+
+	if n.transport == nil {
+		return
+	}
+
 	args := RequestVoteArgs{
 		Term:         term,
 		CandidateID:  n.id,
 		LastLogIndex: lastIdx,
 		LastLogTerm:  lastTerm,
 	}
-
-	if votes >= majority {
-		n.mu.Lock()
-		if n.role == Candidate && n.currentTerm == term {
-			n.becomeLeaderLocked()
-		}
-		n.mu.Unlock()
-		return
-	}
-
 	for _, peer := range peers {
-		if n.transport == nil {
-			break
-		}
-		reply, ok := n.transport.SendRequestVote(n.id, peer, args)
-		if !ok {
-			continue
-		}
-
-		n.mu.Lock()
-		if reply.Term > n.currentTerm {
-			n.stepDownLocked(reply.Term)
-			n.mu.Unlock()
-			return
-		}
-		if n.role != Candidate || n.currentTerm != term {
-			n.mu.Unlock()
-			return
-		}
-		if reply.VoteGranted {
-			votes++
-			if votes >= majority {
-				n.becomeLeaderLocked()
-				n.mu.Unlock()
-				// Immediately assert leadership and replicate logs via empty/pending AppendEntries.
-				n.broadcastAppendEntries()
-				return
-			}
-		}
-		n.mu.Unlock()
+		n.transport.SendRequestVote(n.id, peer, args)
 	}
 }
 
@@ -222,10 +258,9 @@ func (n *Node) becomeLeaderLocked() {
 	}
 }
 
-// Replicate triggers an immediate AppendEntries round if this node is currently Leader.
 func (n *Node) Replicate() {
 	n.mu.Lock()
-	isLeader := n.role == Leader
+	isLeader := n.status == StatusAlive && n.role == Leader
 	n.mu.Unlock()
 	if isLeader {
 		n.broadcastAppendEntries()
@@ -233,154 +268,175 @@ func (n *Node) Replicate() {
 }
 
 func (n *Node) broadcastAppendEntries() {
-	n.mu.Lock()
-	if n.role != Leader {
-		n.mu.Unlock()
-		return
-	}
-	peers := append([]string(nil), n.peers...)
-	n.mu.Unlock()
-
-	for _, peer := range peers {
-		n.sendAppendEntriesToPeer(peer)
-	}
-}
-
-func (n *Node) sendAppendEntriesToPeer(peer string) {
 	if n.transport == nil {
 		return
 	}
 
 	n.mu.Lock()
-	if n.role != Leader {
+	if n.status != StatusAlive || n.role != Leader {
 		n.mu.Unlock()
 		return
 	}
-	nextIdx := n.nextIndex[peer]
-	if nextIdx < 1 {
-		nextIdx = 1
-	}
-	if nextIdx > len(n.log) {
-		nextIdx = len(n.log)
-	}
-	prevLogIndex := nextIdx - 1
-	prevLogTerm := n.log[prevLogIndex].Term
+	peers := append([]string(nil), n.peers...)
+	outgoing := make([]struct {
+		peer string
+		args AppendEntriesArgs
+	}, 0, len(peers))
 
-	var entries []LogEntry
-	if nextIdx < len(n.log) {
-		entries = make([]LogEntry, len(n.log)-nextIdx)
-		copy(entries, n.log[nextIdx:])
-	}
+	for _, peer := range peers {
+		nextIdx := n.nextIndex[peer]
+		if nextIdx < 1 {
+			nextIdx = 1
+		}
+		if nextIdx > len(n.log) {
+			nextIdx = len(n.log)
+		}
+		prevLogIndex := nextIdx - 1
+		prevLogTerm := n.log[prevLogIndex].Term
 
-	args := AppendEntriesArgs{
-		Term:         n.currentTerm,
-		LeaderID:     n.id,
-		PrevLogIndex: prevLogIndex,
-		PrevLogTerm:  prevLogTerm,
-		Entries:      entries,
-		LeaderCommit: n.commitIndex,
+		var entries []LogEntry
+		if nextIdx < len(n.log) {
+			entries = make([]LogEntry, len(n.log)-nextIdx)
+			copy(entries, n.log[nextIdx:])
+		}
+		outgoing = append(outgoing, struct {
+			peer string
+			args AppendEntriesArgs
+		}{
+			peer: peer,
+			args: AppendEntriesArgs{
+				Term:         n.currentTerm,
+				LeaderID:     n.id,
+				PrevLogIndex: prevLogIndex,
+				PrevLogTerm:  prevLogTerm,
+				Entries:      entries,
+				LeaderCommit: n.commitIndex,
+			},
+		})
 	}
 	n.mu.Unlock()
 
-	reply, ok := n.transport.SendAppendEntries(n.id, peer, args)
-	if !ok {
-		return
-	}
-
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	if reply.Term > n.currentTerm {
-		n.stepDownLocked(reply.Term) // we stop being the leader, as someone else has now taken over.
-		return
-	}
-	if n.role != Leader || n.currentTerm != args.Term {
-		return
-	}
-
-	if reply.Success {
-		newMatch := args.PrevLogIndex + len(args.Entries)
-		if newMatch > n.matchIndex[peer] {
-			n.matchIndex[peer] = newMatch
-		}
-		if newMatch+1 > n.nextIndex[peer] {
-			n.nextIndex[peer] = newMatch + 1
-		}
-		n.advanceCommitIndexLocked()
-	} else {
-		if n.nextIndex[peer] > 1 {
-			n.nextIndex[peer]--
-		}
+	for _, msg := range outgoing {
+		n.transport.SendAppendEntries(n.id, msg.peer, msg.args)
 	}
 }
 
-// advanceCommitIndexLocked only entries from the leader's currentTerm are committed by counting replicas.
-func (n *Node) advanceCommitIndexLocked() {
-	majority := (len(n.peers)+1)/2 + 1
-	for idx := len(n.log) - 1; idx > n.commitIndex; idx-- {
-		if n.log[idx].Term != n.currentTerm {
-			continue
-		}
-		replicated := 1
-		for _, peer := range n.peers {
-			if n.matchIndex[peer] >= idx {
-				replicated++
-			}
-		}
-		if replicated >= majority {
-			n.commitIndex = idx
-			n.applyCommittedLocked()
-			return
-		}
-	}
-}
-
-// HandleRequestVote processes an incoming RequestVote RPC
-func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
+func (n *Node) HandleRequestVote(args RequestVoteArgs) (RequestVoteReply, bool) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	if n.status != StatusAlive {
+		n.mu.Unlock()
+		return RequestVoteReply{}, false
+	}
 
 	if args.Term < n.currentTerm {
-		return RequestVoteReply{Term: n.currentTerm, VoteGranted: false}
+		reply := RequestVoteReply{Term: n.currentTerm, VoteGranted: false}
+		n.mu.Unlock()
+		return reply, true
 	}
+
+	steppedDown := false
+	oldRole := n.role
 	if args.Term > n.currentTerm {
 		n.stepDownLocked(args.Term)
+		steppedDown = oldRole != Follower
 	}
 
 	lastIdx := len(n.log) - 1
 	lastTerm := n.log[lastIdx].Term
 	upToDate := args.LastLogTerm > lastTerm || (args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIdx)
 
+	granted := false
 	if (n.votedFor == "" || n.votedFor == args.CandidateID) && upToDate {
 		n.votedFor = args.CandidateID
-		n.toStartElectionTicker = 0
+		n.electionElapsed = 0
 		n.resetElectionTimeoutLocked()
-		return RequestVoteReply{Term: n.currentTerm, VoteGranted: true}
+		granted = true
 	}
+	term := n.currentTerm
+	n.mu.Unlock()
 
-	return RequestVoteReply{Term: n.currentTerm, VoteGranted: false}
+	if steppedDown {
+		n.emit("step_down", args.CandidateID, term, fmt.Sprintf("stepped down to follower at term %d", term))
+	}
+	return RequestVoteReply{Term: term, VoteGranted: granted}, true
 }
 
-// HandleAppendEntries processes an incoming AppendEntries RPC
-func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
+func (n *Node) HandleRequestVoteReply(from string, reqTerm int, reply RequestVoteReply) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	if n.status != StatusAlive {
+		n.mu.Unlock()
+		return
+	}
+
+	if reply.Term > n.currentTerm {
+		oldRole := n.role
+		n.stepDownLocked(reply.Term)
+		term := n.currentTerm
+		n.mu.Unlock()
+		if oldRole != Follower {
+			n.emit("step_down", from, term, fmt.Sprintf("stepped down to follower at term %d", term))
+		}
+		return
+	}
+
+	if n.role != Candidate || n.currentTerm != reqTerm || !reply.VoteGranted {
+		n.mu.Unlock()
+		return
+	}
+
+	if n.votesGranted == nil {
+		n.votesGranted = make(map[string]bool)
+	}
+	n.votesGranted[from] = true
+	majority := (len(n.peers)+1)/2 + 1
+	won := len(n.votesGranted) >= majority
+	term := n.currentTerm
+	if won {
+		n.becomeLeaderLocked()
+	}
+	n.mu.Unlock()
+
+	if won {
+		n.emit("leader_elected", "", term, fmt.Sprintf("elected leader in term %d", term))
+		n.broadcastAppendEntries()
+	}
+}
+
+func (n *Node) HandleAppendEntries(args AppendEntriesArgs) (AppendEntriesReply, bool) {
+	n.mu.Lock()
+	if n.status != StatusAlive {
+		n.mu.Unlock()
+		return AppendEntriesReply{}, false
+	}
 
 	if args.Term < n.currentTerm {
-		return AppendEntriesReply{Term: n.currentTerm, Success: false}
+		reply := AppendEntriesReply{Term: n.currentTerm, Success: false}
+		n.mu.Unlock()
+		return reply, true
 	}
+
+	steppedDown := false
+	oldRole := n.role
 	if args.Term > n.currentTerm {
 		n.stepDownLocked(args.Term)
+		steppedDown = oldRole != Follower
 	} else if n.role != Follower {
 		n.role = Follower
+		n.votesGranted = nil
+		steppedDown = oldRole != Follower
 	}
 
 	n.leaderID = args.LeaderID
-	n.toStartElectionTicker = 0
+	n.electionElapsed = 0
 	n.resetElectionTimeoutLocked()
 
+	term := n.currentTerm
 	if args.PrevLogIndex < 0 || args.PrevLogIndex >= len(n.log) || n.log[args.PrevLogIndex].Term != args.PrevLogTerm {
-		return AppendEntriesReply{Term: n.currentTerm, Success: false}
+		n.mu.Unlock()
+		if steppedDown {
+			n.emit("step_down", args.LeaderID, term, fmt.Sprintf("stepped down to follower at term %d", term))
+		}
+		return AppendEntriesReply{Term: term, Success: false}, true
 	}
 
 	for i, entry := range args.Entries {
@@ -397,6 +453,7 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		}
 	}
 
+	committedTo := 0
 	if args.LeaderCommit > n.commitIndex {
 		lastNewIndex := args.PrevLogIndex + len(args.Entries)
 		newCommit := args.LeaderCommit
@@ -409,22 +466,95 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		if newCommit > n.commitIndex {
 			n.commitIndex = newCommit
 			n.applyCommittedLocked()
+			committedTo = n.commitIndex
 		}
 	}
+	n.mu.Unlock()
 
-	return AppendEntriesReply{Term: n.currentTerm, Success: true}
+	if steppedDown {
+		n.emit("step_down", args.LeaderID, term, fmt.Sprintf("stepped down to follower at term %d", term))
+	}
+	if committedTo > 0 {
+		n.emit("commit_advanced", args.LeaderID, term, fmt.Sprintf("commitIndex -> %d", committedTo))
+	}
+	return AppendEntriesReply{Term: term, Success: true}, true
 }
 
-// Propose appends a command to the leader's local log.
+func (n *Node) HandleAppendEntriesReply(from string, args AppendEntriesArgs, reply AppendEntriesReply) {
+	n.mu.Lock()
+	if n.status != StatusAlive {
+		n.mu.Unlock()
+		return
+	}
+
+	if reply.Term > n.currentTerm {
+		oldRole := n.role
+		n.stepDownLocked(reply.Term)
+		term := n.currentTerm
+		n.mu.Unlock()
+		if oldRole != Follower {
+			n.emit("step_down", from, term, fmt.Sprintf("stepped down to follower at term %d", term))
+		}
+		return
+	}
+
+	if n.role != Leader || n.currentTerm != args.Term {
+		n.mu.Unlock()
+		return
+	}
+
+	committedTo := 0
+	term := n.currentTerm
+	if reply.Success {
+		newMatch := args.PrevLogIndex + len(args.Entries)
+		if newMatch > n.matchIndex[from] {
+			n.matchIndex[from] = newMatch
+		}
+		if newMatch+1 > n.nextIndex[from] {
+			n.nextIndex[from] = newMatch + 1
+		}
+		committedTo = n.advanceCommitIndexLocked()
+	} else {
+		if n.nextIndex[from] == args.PrevLogIndex+1 && n.nextIndex[from] > 1 {
+			n.nextIndex[from]--
+		}
+	}
+	n.mu.Unlock()
+
+	if committedTo > 0 {
+		n.emit("commit_advanced", "", term, fmt.Sprintf("commitIndex -> %d", committedTo))
+	}
+}
+
+func (n *Node) advanceCommitIndexLocked() int {
+	majority := (len(n.peers)+1)/2 + 1
+	for idx := len(n.log) - 1; idx > n.commitIndex; idx-- {
+		if n.log[idx].Term != n.currentTerm {
+			continue
+		}
+		replicated := 1
+		for _, peer := range n.peers {
+			if n.matchIndex[peer] >= idx {
+				replicated++
+			}
+		}
+		if replicated >= majority {
+			n.commitIndex = idx
+			n.applyCommittedLocked()
+			return n.commitIndex
+		}
+	}
+	return 0
+}
+
 func (n *Node) Propose(command string) (LogEntry, error) {
 	if strings.TrimSpace(command) == "" {
 		return LogEntry{}, ErrEmptyCommand
 	}
 
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	if n.role != Leader {
+	if n.status != StatusAlive || n.role != Leader {
+		n.mu.Unlock()
 		return LogEntry{}, ErrNotLeader
 	}
 
@@ -434,10 +564,12 @@ func (n *Node) Propose(command string) (LogEntry, error) {
 		Command: command,
 	}
 	n.log = append(n.log, entry)
+	n.mu.Unlock()
+
+	n.emit("log_appended", "", entry.Term, fmt.Sprintf("#%d %q", entry.Index, entry.Command))
 	return entry, nil
 }
 
-// Snapshot returns a thread-safe copy of the node's observable state.
 func (n *Node) Snapshot() NodeSnapshot {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -448,6 +580,7 @@ func (n *Node) Snapshot() NodeSnapshot {
 	return NodeSnapshot{
 		ID:          n.id,
 		Role:        n.role,
+		Status:      n.status,
 		Term:        n.currentTerm,
 		VotedFor:    n.votedFor,
 		LeaderID:    n.leaderID,
